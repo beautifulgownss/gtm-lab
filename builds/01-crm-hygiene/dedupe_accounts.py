@@ -8,6 +8,10 @@ Review items are labeled by risk:
   - domain_missing:  one side has no domain, so the name is the only evidence (likely a dupe)
   - domain_conflict: both have domains and they differ (likely different companies)
 
+Decision 003: domain_conflict items need corroboration before a human sees them.
+  Signals: same state, same industry, employee count within 25%.
+  Queue only if at least 2 of 3 signals agree. The rest are logged as rejected.
+
 Run from the repo root:  python builds/01-crm-hygiene/dedupe_accounts.py
 Writes builds/01-crm-hygiene/output/auto_merge.csv and review_queue.csv
 """
@@ -25,6 +29,8 @@ load_dotenv()
 HERE = os.path.dirname(__file__)
 ANSWER_KEY = os.path.join(HERE, "..", "..", "sandbox", "answer_key.json")
 OUT = os.path.join(HERE, "output")
+MIN_SIGNALS = 2       # of 3 corroborating signals needed to queue a domain_conflict
+SIZE_TOLERANCE = 0.25  # employee counts within 25% count as "same size"
 
 
 class UnionFind:
@@ -44,8 +50,23 @@ class UnionFind:
 
 def load_accounts():
     with psycopg.connect(os.environ["DATABASE_URL"]) as conn:
-        rows = conn.execute("SELECT id::text, name, domain, created_at FROM accounts").fetchall()
-    return [{"id": r[0], "name": r[1], "domain": r[2], "created_at": r[3]} for r in rows]
+        rows = conn.execute("SELECT id::text, name, domain, created_at, state, industry, employee_count "
+                            "FROM accounts").fetchall()
+    return [{"id": r[0], "name": r[1], "domain": r[2], "created_at": r[3],
+             "state": r[4], "industry": r[5], "employee_count": r[6]} for r in rows]
+
+
+def corroboration(a, b):
+    """Which firmographic signals agree between two accounts."""
+    signals = []
+    if a["state"] and a["state"] == b["state"]:
+        signals.append("state")
+    if a["industry"] and a["industry"] == b["industry"]:
+        signals.append("industry")
+    ea, eb = a["employee_count"], b["employee_count"]
+    if ea and eb and abs(ea - eb) / max(ea, eb) <= SIZE_TOLERANCE:
+        signals.append("size")
+    return signals
 
 
 def auto_merge_clusters(accounts):
@@ -67,22 +88,30 @@ def auto_merge_clusters(accounts):
 
 
 def review_queue(clusters):
-    """Tier 2: clusters whose survivors share a normalized name go to a human."""
+    """Tier 2: clusters whose survivors share a normalized name.
+    Returns (queued, rejected). domain_conflict items must pass corroboration to be queued.
+    """
     by_name = defaultdict(list)
     for c in clusters:
         survivor = c[0]
         names = {normalize_company_name(a["name"]) for a in c} - {None}
         for n in names:
             by_name[n].append(survivor)
-    items = []
+    queued, rejected = [], []
     for name, survivors in by_name.items():
         for i in range(len(survivors)):
             for j in range(i + 1, len(survivors)):
                 a, b = survivors[i], survivors[j]
                 da, db = normalize_domain(a["domain"]), normalize_domain(b["domain"])
                 risk = "domain_conflict" if da and db and da != db else "domain_missing"
-                items.append({"risk": risk, "matched_name": name, "a": a, "b": b})
-    return sorted(items, key=lambda x: x["risk"] != "domain_missing")  # likely dupes first
+                signals = corroboration(a, b)
+                item = {"risk": risk, "matched_name": name, "a": a, "b": b, "signals": signals}
+                if risk == "domain_conflict" and len(signals) < MIN_SIGNALS:
+                    rejected.append(item)
+                else:
+                    queued.append(item)
+    queued.sort(key=lambda x: (x["risk"] != "domain_missing", -len(x["signals"])))
+    return queued, rejected
 
 
 def write_outputs(clusters, items):
@@ -95,11 +124,12 @@ def write_outputs(clusters, items):
                 w.writerow([c[0]["id"], c[0]["name"], dup["id"], dup["name"], normalize_domain(dup["domain"])])
     with open(os.path.join(OUT, "review_queue.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["risk", "matched_name", "a_id", "a_name", "a_domain", "b_id", "b_name", "b_domain", "decision"])
+        w.writerow(["risk", "signals", "matched_name", "a_id", "a_name", "a_domain",
+                    "b_id", "b_name", "b_domain", "decision"])
         for it in items:
             a, b = it["a"], it["b"]
-            w.writerow([it["risk"], it["matched_name"], a["id"], a["name"], a["domain"],
-                        b["id"], b["name"], b["domain"], ""])
+            w.writerow([it["risk"], "+".join(it["signals"]), it["matched_name"], a["id"], a["name"],
+                        a["domain"], b["id"], b["name"], b["domain"], ""])
 
 
 def evaluate(clusters, items):
@@ -135,9 +165,14 @@ def evaluate(clusters, items):
 if __name__ == "__main__":
     accounts = load_accounts()
     clusters = auto_merge_clusters(accounts)
-    items = review_queue(clusters)
+    items, rejected = review_queue(clusters)
     write_outputs(clusters, items)
     total, auto_pairs, auto_correct, caught_auto, caught_review, by_risk = evaluate(clusters, items)
+    truth_key = json.load(open(ANSWER_KEY))["duplicate_accounts"]
+    truth = UnionFind()
+    for p in truth_key:
+        truth.union(p["original_id"], p["duplicate_id"])
+    rejected_real = sum(truth.find(r["a"]["id"]) == truth.find(r["b"]["id"]) for r in rejected)
 
     print(f"Accounts scanned: {len(accounts)}  |  planted duplicates: {total}\n")
     print("TIER 1  Auto-merge (same domain)")
@@ -149,6 +184,7 @@ if __name__ == "__main__":
         real, n = by_risk[risk]
         if n:
             print(f"  {risk:<16} {n:>3} items, {real} real dupes ({real / n:.0%})")
-    print(f"  dupes caught:   {caught_review} of {total}\n")
+    print(f"  dupes caught:   {caught_review} of {total}")
+    print(f"  rejected (failed corroboration): {len(rejected)}, real dupes wrongly rejected: {rejected_real}\n")
     print(f"TOTAL recall:     {(caught_auto + caught_review) / total:.0%}")
     print(f"Review workload:  {len(items)} items  ->  output/review_queue.csv")
