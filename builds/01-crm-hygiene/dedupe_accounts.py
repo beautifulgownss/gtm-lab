@@ -1,11 +1,17 @@
-"""Step 1 of CRM Hygiene: find duplicate accounts with exact matching on normalized keys.
+"""CRM Hygiene, step 1: find duplicate accounts.
 
-Two accounts are linked if they share a normalized domain OR a normalized name.
-Linked accounts form clusters (union-find), so A~B and B~C puts A, B, C together.
-The oldest record in each cluster is the survivor.
+Decision 002: two tiers.
+  - AUTO-MERGE:   same normalized domain. A domain is a strong identifier.
+  - HUMAN REVIEW: same normalized name but not the same domain. Names collide
+                  ("Davis PLC" vs "Davis and Sons"), so a person decides.
+Review items are labeled by risk:
+  - domain_missing:  one side has no domain, so the name is the only evidence (likely a dupe)
+  - domain_conflict: both have domains and they differ (likely different companies)
 
 Run from the repo root:  python builds/01-crm-hygiene/dedupe_accounts.py
+Writes builds/01-crm-hygiene/output/auto_merge.csv and review_queue.csv
 """
+import csv
 import json
 import os
 from collections import defaultdict
@@ -18,6 +24,7 @@ from normalize import normalize_company_name, normalize_domain
 load_dotenv()
 HERE = os.path.dirname(__file__)
 ANSWER_KEY = os.path.join(HERE, "..", "..", "sandbox", "answer_key.json")
+OUT = os.path.join(HERE, "output")
 
 
 class UnionFind:
@@ -41,79 +48,107 @@ def load_accounts():
     return [{"id": r[0], "name": r[1], "domain": r[2], "created_at": r[3]} for r in rows]
 
 
-def find_clusters(accounts):
+def auto_merge_clusters(accounts):
+    """Tier 1: cluster on normalized domain only."""
     uf = UnionFind()
-    reasons = defaultdict(set)  # cluster member -> which keys matched
-    for key_name, fn, field in [("domain", normalize_domain, "domain"),
-                                ("name", normalize_company_name, "name")]:
-        buckets = defaultdict(list)
-        for a in accounts:
-            k = fn(a[field])
-            if k:
-                buckets[k].append(a["id"])
-        for ids in buckets.values():
-            if len(ids) > 1:
-                for other in ids[1:]:
-                    uf.union(ids[0], other)
-                for i in ids:
-                    reasons[i].add(key_name)
-
+    buckets = defaultdict(list)
+    for a in accounts:
+        uf.find(a["id"])
+        d = normalize_domain(a["domain"])
+        if d:
+            buckets[d].append(a["id"])
+    for ids in buckets.values():
+        for other in ids[1:]:
+            uf.union(ids[0], other)
     clusters = defaultdict(list)
     for a in accounts:
         clusters[uf.find(a["id"])].append(a)
-    return [c for c in clusters.values() if len(c) > 1], reasons
+    return [sorted(c, key=lambda a: a["created_at"]) for c in clusters.values()]
 
 
-def to_pairs(clusters):
-    """Survivor = oldest record. Every other member is a duplicate of it."""
-    pairs = []
+def review_queue(clusters):
+    """Tier 2: clusters whose survivors share a normalized name go to a human."""
+    by_name = defaultdict(list)
     for c in clusters:
-        c = sorted(c, key=lambda a: a["created_at"])
         survivor = c[0]
-        pairs += [(survivor["id"], dup["id"]) for dup in c[1:]]
-    return pairs
+        names = {normalize_company_name(a["name"]) for a in c} - {None}
+        for n in names:
+            by_name[n].append(survivor)
+    items = []
+    for name, survivors in by_name.items():
+        for i in range(len(survivors)):
+            for j in range(i + 1, len(survivors)):
+                a, b = survivors[i], survivors[j]
+                da, db = normalize_domain(a["domain"]), normalize_domain(b["domain"])
+                risk = "domain_conflict" if da and db and da != db else "domain_missing"
+                items.append({"risk": risk, "matched_name": name, "a": a, "b": b})
+    return sorted(items, key=lambda x: x["risk"] != "domain_missing")  # likely dupes first
 
 
-def evaluate(pairs, clusters):
-    """Score against the answer key.
-    Recall: a planted dupe counts as caught if both records land in the same cluster.
-    Precision: a flagged pair counts as real if the answer key links the two records.
-    """
+def write_outputs(clusters, items):
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, "auto_merge.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["survivor_id", "survivor_name", "duplicate_id", "duplicate_name", "domain"])
+        for c in clusters:
+            for dup in c[1:]:
+                w.writerow([c[0]["id"], c[0]["name"], dup["id"], dup["name"], normalize_domain(dup["domain"])])
+    with open(os.path.join(OUT, "review_queue.csv"), "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["risk", "matched_name", "a_id", "a_name", "a_domain", "b_id", "b_name", "b_domain", "decision"])
+        for it in items:
+            a, b = it["a"], it["b"]
+            w.writerow([it["risk"], it["matched_name"], a["id"], a["name"], a["domain"],
+                        b["id"], b["name"], b["domain"], ""])
+
+
+def evaluate(clusters, items):
     with open(ANSWER_KEY) as f:
-        key = json.load(f)
+        planted = json.load(f)["duplicate_accounts"]
     truth = UnionFind()
-    for p in key["duplicate_accounts"]:
+    for p in planted:
         truth.union(p["original_id"], p["duplicate_id"])
-    cluster_of = {a["id"]: i for i, c in enumerate(clusters) for a in c}
+    is_real = lambda x, y: truth.find(x) == truth.find(y)
 
-    misses = [p for p in key["duplicate_accounts"]
-              if cluster_of.get(p["original_id"]) is None
-              or cluster_of.get(p["original_id"]) != cluster_of.get(p["duplicate_id"])]
-    false_pos = [p for p in pairs if truth.find(p[0]) != truth.find(p[1])]
-    recall = 1 - len(misses) / len(key["duplicate_accounts"])
-    precision = 1 - len(false_pos) / len(pairs) if pairs else 0
-    return precision, recall, misses, false_pos
+    auto_pairs = [(c[0]["id"], d["id"]) for c in clusters for d in c[1:]]
+    auto_correct = sum(is_real(*p) for p in auto_pairs)
+
+    cluster_of = {a["id"]: i for i, c in enumerate(clusters) for a in c}
+    review_ids = {(it["a"]["id"], it["b"]["id"]) for it in items}
+    caught_auto = caught_review = 0
+    for p in planted:
+        o, d = p["original_id"], p["duplicate_id"]
+        if cluster_of[o] == cluster_of[d]:
+            caught_auto += 1
+        else:
+            so, sd = clusters[cluster_of[o]][0]["id"], clusters[cluster_of[d]][0]["id"]
+            if (so, sd) in review_ids or (sd, so) in review_ids:
+                caught_review += 1
+
+    by_risk = defaultdict(lambda: [0, 0])  # risk -> [real, total]
+    for it in items:
+        by_risk[it["risk"]][1] += 1
+        by_risk[it["risk"]][0] += is_real(it["a"]["id"], it["b"]["id"])
+    return len(planted), auto_pairs, auto_correct, caught_auto, caught_review, by_risk
 
 
 if __name__ == "__main__":
     accounts = load_accounts()
-    clusters, reasons = find_clusters(accounts)
-    pairs = to_pairs(clusters)
-    precision, recall, misses, false_pos = evaluate(pairs, clusters)
-    by_id = {a["id"]: a for a in accounts}
+    clusters = auto_merge_clusters(accounts)
+    items = review_queue(clusters)
+    write_outputs(clusters, items)
+    total, auto_pairs, auto_correct, caught_auto, caught_review, by_risk = evaluate(clusters, items)
 
-    print(f"Accounts scanned:   {len(accounts)}")
-    print(f"Duplicate pairs:    {len(pairs)}")
-    print(f"Precision:          {precision:.0%}  (of pairs flagged, how many were real)")
-    print(f"Recall:             {recall:.0%}  (of planted dupes, how many were caught)")
-
-    if misses:
-        print(f"\nMissed ({len(misses)}):")
-        for m in misses:
-            o, d = by_id[m["original_id"]], by_id[m["duplicate_id"]]
-            print(f"  {o['name']!r} / {o['domain']!r}  vs  {d['name']!r} / {d['domain']!r}  [{m['name_mess']}, {m['domain_mess']}]")
-    if false_pos:
-        print(f"\nFalse positives ({len(false_pos)}):")
-        for fp in list(false_pos)[:10]:
-            a, b = (by_id[i] for i in fp)
-            print(f"  {a['name']!r} / {a['domain']!r}  vs  {b['name']!r} / {b['domain']!r}")
+    print(f"Accounts scanned: {len(accounts)}  |  planted duplicates: {total}\n")
+    print("TIER 1  Auto-merge (same domain)")
+    print(f"  pairs merged:   {len(auto_pairs)}")
+    print(f"  precision:      {auto_correct / len(auto_pairs):.0%}" if auto_pairs else "  precision: n/a")
+    print(f"  dupes caught:   {caught_auto} of {total}\n")
+    print("TIER 2  Human review (same name, different or missing domain)")
+    for risk in ("domain_missing", "domain_conflict"):
+        real, n = by_risk[risk]
+        if n:
+            print(f"  {risk:<16} {n:>3} items, {real} real dupes ({real / n:.0%})")
+    print(f"  dupes caught:   {caught_review} of {total}\n")
+    print(f"TOTAL recall:     {(caught_auto + caught_review) / total:.0%}")
+    print(f"Review workload:  {len(items)} items  ->  output/review_queue.csv")
