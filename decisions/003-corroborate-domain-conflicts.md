@@ -27,5 +27,14 @@ C. Check three signals: same state, same industry, employee count within 25%. Qu
 
 91% less review work with no loss in recall.
 
-## Blind spot
-The seed plants no real duplicates with two different domains, so this rule has not been tested against the case it exists for. Next: plant a few rebrand-style dupes (acme.com vs acme.io, same firmographics) and confirm they get queued.
+## Blind spot (tested)
+The first seed planted no real duplicates with two different domains, so the rule was untested on the case it exists for. Added 5 rebrand dupes to the seed (acme.com to acme.io, .ai, .co, .app) with matching firmographics.
+
+| | Result |
+|---|---|
+| Rebrands queued for review | 5 of 5 |
+| Signals matched | all 3 on every rebrand |
+| Review queue | 10 items, 9 real (90%) |
+| Total recall | 100% |
+
+Idea for later: a shared domain stem with a different TLD (reed.com vs reed.ai) is itself a strong signal and could rank those items first.

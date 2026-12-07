@@ -26,6 +26,7 @@ NOW = datetime.now(timezone.utc)
 # ---- Volumes ----
 N_ACCOUNTS = 500
 N_DUP_ACCOUNTS = 40
+N_REBRANDS = 5
 N_CONTACTS = 2000
 N_DUP_CONTACTS = 100
 N_ORPHANS = 150
@@ -125,6 +126,16 @@ for orig in random.sample(accounts, N_DUP_ACCOUNTS):
     accounts.append(dup)
     dup_accounts_key.append({"original_id": str(orig["id"]), "duplicate_id": str(dup["id"]),
                              "name_mess": nm, "domain_mess": dm})
+# Planted rebrand duplicates: same company, same firmographics, new top-level domain
+# (acme.com -> acme.io). Tests that dedupe doesn't throw these away as "different domains".
+dup_ids = {p["original_id"] for p in dup_accounts_key}
+for orig in random.sample([a for a in accounts[:N_ACCOUNTS] if str(a["id"]) not in dup_ids], N_REBRANDS):
+    tld = random.choice([".io", ".co", ".ai", ".app"])
+    dup = {**orig, "id": uuid.uuid4(), "domain": orig["domain"].rsplit(".", 1)[0] + tld,
+           "owner": random.choice(OWNERS), "created_at": ago(30, 399)}
+    accounts.append(dup)
+    dup_accounts_key.append({"original_id": str(orig["id"]), "duplicate_id": str(dup["id"]),
+                             "name_mess": "none", "domain_mess": f"rebrand_{tld[1:]}"})
 clean_accounts = accounts[:N_ACCOUNTS]
 
 # ---------------- Contacts ----------------
@@ -244,7 +255,7 @@ answer_key = {
 with open(os.path.join(os.path.dirname(__file__), "answer_key.json"), "w") as f:
     json.dump(answer_key, f, indent=2)
 
-print(f"accounts:       {len(accounts)}  ({N_DUP_ACCOUNTS} planted duplicates)")
+print(f"accounts:       {len(accounts)}  ({N_DUP_ACCOUNTS} planted duplicates, {N_REBRANDS} rebrands)")
 print(f"contacts:       {len(contacts)}  ({N_DUP_CONTACTS} duplicates, {N_ORPHANS} orphans, {N_STALE} stale)")
 print(f"opportunities:  {len(opps)}  ({sum(o['is_won'] for o in opps)} closed-won)")
 print(f"workspaces:     {len(workspaces)}  ({sum(1 for w in workspaces if w['account_id'] is None)} not linked to CRM)")
